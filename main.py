@@ -32,7 +32,7 @@ def main(page: ft.Page):
         return (valor or "").replace(",", "").replace(" ", "").strip()
 
     def formatear_texto_importe(valor):
-        valor = (valor or "").replace(",", "").replace(" ", "")
+        valor = str(valor if valor is not None else "").replace(",", "").replace(" ", "")
         negativo = valor.startswith("-")
         if negativo:
             valor = valor[1:]
@@ -1334,14 +1334,20 @@ def main(page: ft.Page):
                         ], alignment=ft.MainAxisAlignment.SPACE_AROUND),
                         ft.ProgressBar(value=porcentaje_pagado/100, color=colores["purple"], bgcolor=colores["borde"]),
                         ft.Text(f"{porcentaje_pagado:.1f}% pagado", size=11, color=colores["purple"], text_align=ft.TextAlign.CENTER),
-                        ft.ElevatedButton(
-                            "Registrar Pago",
-                            icon="payment",
-                            on_click=lambda e, x=id_pres: abrir_registrar_pago(x),
-                            bgcolor=colores["purple"],
-                            color="white",
-                            width=float("inf")
-                        )
+                        ft.Row([
+                            ft.ElevatedButton(
+                                "Pagar", icon="payment", expand=True,
+                                disabled=saldo_pendiente <= 0,
+                                on_click=lambda e, x=id_pres, cuota=cuota_mensual, saldo=saldo_pendiente:
+                                    pagar_cuota_prestamo(x, min(cuota, saldo)),
+                                bgcolor=colores["purple"], color="white",
+                            ),
+                            ft.OutlinedButton(
+                                "Abonar", icon="add", expand=True,
+                                disabled=saldo_pendiente <= 0,
+                                on_click=lambda e, x=id_pres, saldo=saldo_pendiente: abrir_registrar_pago(x, saldo),
+                            ),
+                        ]),
                     ], spacing=8),
                     padding=12,
                     border_radius=12,
@@ -2432,6 +2438,7 @@ def main(page: ft.Page):
     input_pago_monto = ft.TextField(
         label="Monto del pago",
         keyboard_type=ft.KeyboardType.NUMBER,
+        on_change=formatear_campo_importe,
         color=colores["texto"],
         text_size=16,
         border_color="purple700",
@@ -2725,13 +2732,25 @@ def main(page: ft.Page):
     
     # Variable para almacenar el ID del préstamo al registrar pago
     prestamo_id_pago = [None]
+    saldo_prestamo_pago = [0]
+
+    def pagar_cuota_prestamo(id_prestamo, monto):
+        if monto <= 0:
+            return
+        if db.registrar_pago_prestamo(id_prestamo, monto):
+            actualizar_vista()
+            page.show_snack_bar(ft.SnackBar(
+                content=ft.Text(f"Cuota pagada: ${monto:,.0f}"), bgcolor=get_colores()["verde"]
+            ))
+        else:
+            page.show_snack_bar(ft.SnackBar(content=ft.Text("No se pudo registrar el pago."), bgcolor="red"))
     
     # Dialogo para registrar pago de préstamo
     bottom_sheet_pago_prestamo = ft.BottomSheet(
         ft.Container(
             ft.Column(
                 [
-                    ft.Text("💳 Registrar Pago", size=20, weight=ft.FontWeight.BOLD),
+                    ft.Text("Abonar al préstamo", size=20, weight=ft.FontWeight.BOLD),
                     input_pago_monto,
                     ft.ElevatedButton("Confirmar Pago", on_click=lambda e: registrar_pago(e), width=float("inf"))
                 ],
@@ -2746,8 +2765,9 @@ def main(page: ft.Page):
         use_safe_area=True
     )
     
-    def abrir_registrar_pago(id_prestamo):
+    def abrir_registrar_pago(id_prestamo, saldo):
         prestamo_id_pago[0] = id_prestamo
+        saldo_prestamo_pago[0] = saldo
         input_pago_monto.value = ""
         input_pago_monto.error_text = None
         bottom_sheet_pago_prestamo.open = True
@@ -2772,11 +2792,17 @@ def main(page: ft.Page):
             input_pago_monto.error_text = "Debe ser mayor a 0"
             page.update()
             return
+
+        if monto > saldo_prestamo_pago[0]:
+            input_pago_monto.error_text = "El abono supera el saldo pendiente"
+            page.update()
+            return
         
         if db.registrar_pago_prestamo(prestamo_id_pago[0], monto):
             input_pago_monto.value = ""
             bottom_sheet_pago_prestamo.open = False
             actualizar_vista()
+            page.show_snack_bar(ft.SnackBar(content=ft.Text(f"Abono registrado: ${monto:,.0f}"), bgcolor=get_colores()["verde"]))
         else:
             input_pago_monto.error_text = "Error al registrar pago"
             page.update()
@@ -3895,7 +3921,7 @@ def main(page: ft.Page):
         page.floating_action_button.visible = (
             app_desbloqueada[0]
             and not contenedor_onboarding.visible
-            and vista_actual not in ("balance", "configuracion")
+            and vista_actual not in ("balance", "configuracion", "presupuestos")
         )
         page.floating_action_button.bgcolor = colores_actuales["azul"]
         page.floating_action_button.foreground_color = "white"

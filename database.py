@@ -1016,21 +1016,19 @@ class Database:
     def registrar_pago_prestamo(self, id_prestamo, monto_pago):
         try:
             cursor = self.conn.cursor()
-            cursor.execute("SELECT monto_total, monto_pagado FROM prestamos WHERE id = ?", (id_prestamo,))
-            result = cursor.fetchone()
-            if result:
-                monto_total, monto_pagado = result
-                nuevo_monto_pagado = monto_pagado + monto_pago
-                
-                if nuevo_monto_pagado >= monto_total:
-                    cursor.execute("UPDATE prestamos SET monto_pagado = ?, activo = 0 WHERE id = ?", 
-                                   (monto_total, id_prestamo))
-                else:
-                    cursor.execute("UPDATE prestamos SET monto_pagado = ? WHERE id = ?", 
-                                   (nuevo_monto_pagado, id_prestamo))
-                self.conn.commit()
-                return True
+            if monto_pago <= 0:
+                return False
+            # Comprueba el saldo al guardar, incluso si la pantalla tenía datos anteriores.
+            cursor.execute("""
+                UPDATE prestamos
+                SET monto_pagado = monto_pagado + ?,
+                    activo = CASE WHEN monto_pagado + ? >= monto_total THEN 0 ELSE 1 END
+                WHERE id = ? AND activo = 1 AND ? <= monto_total - monto_pagado
+            """, (monto_pago, monto_pago, id_prestamo, monto_pago))
+            self.conn.commit()
+            return cursor.rowcount == 1
         except Exception as e:
+            self.conn.rollback()
             print(f"Error al registrar pago: {e}")
             return False
     
