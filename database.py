@@ -90,6 +90,39 @@ class Database:
                 completado INTEGER DEFAULT 0
             )
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS ahorro_operaciones (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ahorro_id INTEGER NOT NULL,
+                tipo TEXT NOT NULL,
+                monto REAL NOT NULL,
+                cuenta_bancaria_id INTEGER,
+                fecha TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS cuentas_por_cobrar (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                persona TEXT NOT NULL,
+                concepto TEXT,
+                monto REAL NOT NULL,
+                fecha TEXT NOT NULL,
+                vencimiento TEXT,
+                desembolsado INTEGER DEFAULT 0,
+                medio_pago TEXT,
+                cuenta_bancaria_id INTEGER
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS cobros_personales (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                deuda_id INTEGER NOT NULL,
+                monto REAL NOT NULL,
+                fecha TEXT NOT NULL,
+                medio_pago TEXT,
+                cuenta_bancaria_id INTEGER
+            )
+        """)
         # Tabla de compras a crédito
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS creditos (
@@ -135,6 +168,15 @@ class Database:
         """)
         # Migración aditiva para conservar las bases de datos ya existentes.
         columnas_nuevas = {
+            "cuentas_por_cobrar": {
+                "desembolsado": "INTEGER DEFAULT 0",
+                "medio_pago": "TEXT",
+                "cuenta_bancaria_id": "INTEGER",
+            },
+            "cobros_personales": {
+                "medio_pago": "TEXT",
+                "cuenta_bancaria_id": "INTEGER",
+            },
             "movimientos": {
                 # NULL conserva el desconocimiento del medio de pago de los registros viejos.
                 "medio_pago": "TEXT",
@@ -591,7 +633,7 @@ class Database:
             cursor = self.conn.cursor()
             datos = {}
             
-            tablas = ['movimientos', 'suscripciones', 'prestamos', 'ahorros', 'creditos', 'cuentas_bancarias', 'presupuestos', 'transferencias', 'categorias_personalizadas']
+            tablas = ['movimientos', 'suscripciones', 'prestamos', 'ahorros', 'creditos', 'cuentas_bancarias', 'presupuestos', 'transferencias', 'categorias_personalizadas', 'ahorro_operaciones', 'cuentas_por_cobrar', 'cobros_personales']
             
             for tabla in tablas:
                 cursor.execute(f"SELECT * FROM {tabla}")
@@ -608,12 +650,15 @@ class Database:
         try:
             datos = json.loads(json_data)
             cursor = self.conn.cursor()
-            tablas_permitidas = {"movimientos", "suscripciones", "prestamos", "ahorros", "creditos", "cuentas_bancarias", "presupuestos", "transferencias", "categorias_personalizadas"}
+            tablas_permitidas = {"movimientos", "suscripciones", "prestamos", "ahorros", "creditos", "cuentas_bancarias", "presupuestos", "transferencias", "categorias_personalizadas", "ahorro_operaciones", "cuentas_por_cobrar", "cobros_personales"}
             tablas_requeridas = {"movimientos", "suscripciones", "prestamos", "ahorros", "creditos", "cuentas_bancarias", "presupuestos", "transferencias"}
             if not isinstance(datos, dict) or not tablas_requeridas.issubset(datos) or not set(datos).issubset(tablas_permitidas):
                 return False
             # Compatibilidad con respaldos antiguos, que no incluían categorías personalizadas.
             datos.setdefault("categorias_personalizadas", [])
+            datos.setdefault("ahorro_operaciones", [])
+            datos.setdefault("cuentas_por_cobrar", [])
+            datos.setdefault("cobros_personales", [])
 
             # Valida toda la estructura antes de modificar nada. Los respaldos
             # exportados incluyen listas vacías para tablas sin registros.
@@ -716,7 +761,14 @@ class Database:
             
             ingresos = sum(d[1] for d in datos if d[0] == 'ingreso')
             gastos = sum(d[1] for d in datos if d[0] == 'gasto')
-            return ingresos, gastos, (ingresos - gastos)
+            pagos_manuales = self.conn.execute("""
+                SELECT COALESCE(SUM(t.monto),0) FROM transferencias t
+                JOIN creditos c ON c.id=t.credito_id WHERE c.movimiento_id IS NULL
+            """).fetchone()[0]
+            gastos += pagos_manuales
+            cobros = self.conn.execute("SELECT COALESCE(SUM(monto),0) FROM cobros_personales").fetchone()[0]
+            prestamos = self.conn.execute("SELECT COALESCE(SUM(monto),0) FROM cuentas_por_cobrar WHERE desembolsado=1").fetchone()[0]
+            return ingresos + cobros, gastos, (ingresos + cobros - gastos - prestamos)
         except Exception as e:
             print(f"Error al obtener balance: {e}")
             return 0, 0, 0
@@ -732,7 +784,17 @@ class Database:
             
             ingresos = sum(d[1] for d in datos if d[0] == 'ingreso')
             gastos = sum(d[1] for d in datos if d[0] == 'gasto')
-            return ingresos, gastos
+            pagos_manuales = self.conn.execute("""
+                SELECT COALESCE(SUM(t.monto),0) FROM transferencias t
+                JOIN creditos c ON c.id=t.credito_id WHERE c.movimiento_id IS NULL
+                AND strftime('%Y-%m',t.fecha)=?
+            """, (f"{anio:04d}-{mes:02d}",)).fetchone()[0]
+            gastos += pagos_manuales
+            cobros = self.conn.execute(
+                "SELECT COALESCE(SUM(monto),0) FROM cobros_personales WHERE strftime('%Y-%m',fecha)=?",
+                (f"{anio:04d}-{mes:02d}",),
+            ).fetchone()[0]
+            return ingresos + cobros, gastos
         except Exception as e:
             print(f"Error al obtener balance mensual: {e}")
             return 0, 0
@@ -883,7 +945,7 @@ class Database:
             return False, "No se pudo actualizar el movimiento."
 
     def registrar_movimiento_financiero(
-        self, tipo, categoria, monto, descripcion, medio_pago="efectivo", cuenta_id=None
+        self, tipo, categoria, monto, descripcion, medio_pago="efectivo", cuenta_id=None, cuotas=1
     ):
         """Registra movimiento y su efecto bancario/crédito en una transacción."""
         if tipo not in ("ingreso", "gasto") or monto <= 0:
@@ -892,6 +954,8 @@ class Database:
             return False, "Selecciona un método de pago válido."
         if medio_pago == "tarjeta_credito" and tipo != "gasto":
             return False, "Las tarjetas de crédito solo se pueden usar para gastos."
+        if medio_pago == "tarjeta_credito" and (not isinstance(cuotas, int) or cuotas < 1):
+            return False, "Indica una cantidad válida de cuotas."
         if medio_pago != "efectivo" and cuenta_id is None:
             return False, "Selecciona una cuenta para este movimiento."
 
@@ -946,13 +1010,13 @@ class Database:
                     )
 
             if medio_pago == "tarjeta_credito":
-                # Compras capturadas desde Inicio se registran por defecto a 1 cuota y 0%.
+                # Una sola compra vinculada al movimiento original, sin duplicar el gasto.
                 cursor.execute(
                     "INSERT INTO creditos "
                     "(descripcion, banco, monto_total, meses_sin_intereses, cuota_mensual, "
                     "fecha_compra, tasa_interes, cuenta_bancaria_id, movimiento_id) "
-                    "VALUES (?, ?, ?, 1, ?, ?, 0, ?, ?)",
-                    (descripcion, nombre_cuenta, monto, monto, fecha[:10], cuenta_id, movimiento_id),
+                    "VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                    (descripcion, nombre_cuenta, monto, cuotas, monto / cuotas, fecha[:10], cuenta_id, movimiento_id),
                 )
                 credito_id = cursor.lastrowid
                 cursor.execute(
@@ -971,6 +1035,69 @@ class Database:
             return False, "No se pudo guardar el movimiento. Intenta de nuevo."
     
     # --- Métodos para Préstamos ---
+
+    def obtener_prestado_personal_mes(self, mes, anio):
+        return self.conn.execute("""
+            SELECT COALESCE(SUM(monto),0) FROM cuentas_por_cobrar
+            WHERE desembolsado=1 AND strftime('%Y-%m',fecha)=?
+        """, (f"{anio:04d}-{mes:02d}",)).fetchone()[0]
+
+    def agregar_por_cobrar(self, persona, concepto, monto, vencimiento=None, cuenta_id=None):
+        if not persona.strip() or monto <= 0:
+            return False
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            if cuenta_id is not None:
+                cuenta = self.conn.execute(
+                    "SELECT tipo_cuenta,saldo FROM cuentas_bancarias WHERE id=? AND activa=1", (cuenta_id,)
+                ).fetchone()
+                if not cuenta or "credit" in str(cuenta[0]).lower().replace("é", "e") or (cuenta[1] or 0) < monto:
+                    self.conn.rollback()
+                    return False
+                self.conn.execute("UPDATE cuentas_bancarias SET saldo=saldo-? WHERE id=?", (monto, cuenta_id))
+            self.conn.execute("""INSERT INTO cuentas_por_cobrar
+                (persona,concepto,monto,fecha,vencimiento,desembolsado,medio_pago,cuenta_bancaria_id)
+                VALUES (?,?,?,?,?,1,?,?)""",
+                (persona.strip(), concepto, monto, datetime.date.today().isoformat(), vencimiento,
+                 "banco" if cuenta_id is not None else "efectivo", cuenta_id))
+            self.conn.commit()
+            return True
+        except Exception:
+            self.conn.rollback()
+            return False
+
+    def obtener_por_cobrar(self):
+        return self.conn.execute("""
+            SELECT d.id,d.persona,d.concepto,d.monto,d.fecha,d.vencimiento,COALESCE(SUM(c.monto),0)
+            FROM cuentas_por_cobrar d LEFT JOIN cobros_personales c ON c.deuda_id=d.id
+            GROUP BY d.id ORDER BY d.id DESC
+        """).fetchall()
+
+    def registrar_cobro_personal(self, deuda_id, monto, cuenta_id=None):
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            saldo = self.conn.execute("""
+                SELECT d.monto - COALESCE(SUM(c.monto),0) FROM cuentas_por_cobrar d
+                LEFT JOIN cobros_personales c ON c.deuda_id=d.id WHERE d.id=? GROUP BY d.id
+            """, (deuda_id,)).fetchone()
+            if not saldo or monto <= 0 or monto > saldo[0]:
+                self.conn.rollback()
+                return False
+            if cuenta_id is not None:
+                cuenta = self.conn.execute(
+                    "SELECT tipo_cuenta FROM cuentas_bancarias WHERE id=? AND activa=1", (cuenta_id,)
+                ).fetchone()
+                if not cuenta or "credit" in str(cuenta[0]).lower().replace("é", "e"):
+                    self.conn.rollback()
+                    return False
+                self.conn.execute("UPDATE cuentas_bancarias SET saldo=COALESCE(saldo,0)+? WHERE id=?", (monto, cuenta_id))
+            self.conn.execute("INSERT INTO cobros_personales (deuda_id,monto,fecha,medio_pago,cuenta_bancaria_id) VALUES (?,?,?,?,?)",
+                              (deuda_id, monto, datetime.date.today().isoformat(), "banco" if cuenta_id is not None else "efectivo", cuenta_id))
+            self.conn.commit()
+            return True
+        except Exception:
+            self.conn.rollback()
+            return False
     
     def agregar_prestamo(self, banco, monto_total, cuota_mensual, dia_pago):
         try:
@@ -1044,15 +1171,28 @@ class Database:
     
     # --- Métodos para Ahorros ---
     
-    def agregar_ahorro(self, nombre, meta):
+    def agregar_ahorro(self, nombre, meta, aporte=0, cuenta_id=None):
         try:
+            if meta <= 0 or aporte < 0 or aporte > meta:
+                return False
             cursor = self.conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            if aporte and cuenta_id is not None:
+                cuenta = cursor.execute("SELECT tipo_cuenta, saldo FROM cuentas_bancarias WHERE id=? AND activa=1", (cuenta_id,)).fetchone()
+                if not cuenta or 'credit' in str(cuenta[0]).lower().replace('é', 'e') or (cuenta[1] or 0) < aporte:
+                    self.conn.rollback()
+                    return False
+                cursor.execute("UPDATE cuentas_bancarias SET saldo=saldo-? WHERE id=?", (aporte, cuenta_id))
             fecha_inicio = datetime.datetime.now().strftime("%Y-%m-%d")
-            cursor.execute("INSERT INTO ahorros (nombre, meta, fecha_inicio) VALUES (?, ?, ?)",
-                           (nombre, meta, fecha_inicio))
+            cursor.execute("INSERT INTO ahorros (nombre, meta, fecha_inicio, monto_actual, completado) VALUES (?, ?, ?, ?, ?)",
+                           (nombre, meta, fecha_inicio, aporte, 0))
+            if aporte:
+                cursor.execute("INSERT INTO ahorro_operaciones (ahorro_id,tipo,monto,cuenta_bancaria_id,fecha) VALUES (?,?,?,?,?)",
+                               (cursor.lastrowid, 'aporte', aporte, cuenta_id, datetime.datetime.now().isoformat(sep=' ', timespec='seconds')))
             self.conn.commit()
             return True
         except Exception as e:
+            self.conn.rollback()
             print(f"Error al agregar ahorro: {e}")
             return False
     
@@ -1074,6 +1214,56 @@ class Database:
         except Exception as e:
             print(f"Error al obtener total de ahorros: {e}")
             return 0
+
+    def obtener_reserva_ahorro_mes(self, mes, anio):
+        """Aportes menos retiros del mes; no son gastos de movimientos."""
+        try:
+            return self.conn.execute("""
+                SELECT COALESCE(SUM(CASE WHEN tipo='aporte' THEN monto ELSE -monto END), 0)
+                FROM ahorro_operaciones WHERE strftime('%Y-%m', fecha) = ?
+            """, (f"{anio:04d}-{mes:02d}",)).fetchone()[0]
+        except Exception:
+            return 0
+
+    def operar_ahorro_con_origen(self, id_ahorro, monto, cuenta_id=None, retirar=False):
+        """Reserva o devuelve dinero sin crear un gasto; actualiza banco y meta juntos."""
+        try:
+            if monto <= 0:
+                return False
+            self.conn.execute("BEGIN IMMEDIATE")
+            ahorro = self.conn.execute("SELECT meta, monto_actual FROM ahorros WHERE id=?", (id_ahorro,)).fetchone()
+            if not ahorro:
+                self.conn.rollback()
+                return False
+            meta, actual = ahorro
+            actual = actual or 0
+            if monto > (actual if retirar else meta - actual):
+                self.conn.rollback()
+                return False
+            if cuenta_id is not None:
+                cuenta = self.conn.execute(
+                    "SELECT tipo_cuenta, saldo FROM cuentas_bancarias WHERE id=? AND activa=1", (cuenta_id,)
+                ).fetchone()
+                if not cuenta or 'credit' in str(cuenta[0]).lower().replace('é', 'e'):
+                    self.conn.rollback()
+                    return False
+                if not retirar and (cuenta[1] or 0) < monto:
+                    self.conn.rollback()
+                    return False
+                self.conn.execute("UPDATE cuentas_bancarias SET saldo=saldo+? WHERE id=?",
+                                  (monto if retirar else -monto, cuenta_id))
+            nuevo = actual - monto if retirar else actual + monto
+            # Una meta alcanzada sigue visible para poder retirar sus fondos.
+            self.conn.execute("UPDATE ahorros SET monto_actual=? WHERE id=?", (nuevo, id_ahorro))
+            self.conn.execute("INSERT INTO ahorro_operaciones (ahorro_id,tipo,monto,cuenta_bancaria_id,fecha) VALUES (?,?,?,?,?)",
+                              (id_ahorro, 'retiro' if retirar else 'aporte', monto, cuenta_id,
+                               datetime.datetime.now().isoformat(sep=' ', timespec='seconds')))
+            self.conn.commit()
+            return True
+        except Exception as e:
+            self.conn.rollback()
+            print(f"Error al operar ahorro: {e}")
+            return False
     
     def agregar_monto_ahorro(self, id_ahorro, monto):
         try:
@@ -1187,7 +1377,15 @@ class Database:
                 "movimiento_id IS NULL OR substr(fecha_compra, 1, 7) != ?) ",
                 (f"{anio:04d}-{mes:02d}",),
             )
-            return cursor.fetchone()[0] or 0
+            # Reserva solo las cuotas que aún no aparecen como pagadas este mes.
+            filas = self.conn.execute("""
+                SELECT c.cuota_mensual, COALESCE(SUM(t.monto),0)
+                FROM creditos c LEFT JOIN transferencias t
+                  ON t.credito_id=c.id AND strftime('%Y-%m',t.fecha)=?
+                WHERE c.pagado=0 AND (c.movimiento_id IS NULL OR substr(c.fecha_compra,1,7)!=?)
+                GROUP BY c.id
+            """, (f"{anio:04d}-{mes:02d}", f"{anio:04d}-{mes:02d}")).fetchall()
+            return sum(max(0, cuota - pagado) for cuota, pagado in filas)
         except Exception as e:
             print(f"Error al calcular cuotas del mes: {e}")
             return 0
@@ -1243,19 +1441,32 @@ class Database:
                 descripcion, meses_totales, meses_pagados, cuota, tarjeta_id = result
                 nuevos_meses_pagados = meses_pagados + 1
 
-                if tarjeta_id is not None:
-                    if cuenta_pago_id is None:
-                        self.conn.rollback()
-                        return False
-                    cursor.execute(
-                        "SELECT saldo FROM cuentas_bancarias "
-                        "WHERE id = ? AND activa = 1 AND tipo_cuenta != 'credito'",
+                if tarjeta_id is None and cuenta_pago_id is not None:
+                    cuenta_pago = cursor.execute(
+                        "SELECT saldo,tipo_cuenta FROM cuentas_bancarias WHERE id=? AND activa=1",
                         (cuenta_pago_id,),
-                    )
-                    cuenta_pago = cursor.fetchone()
-                    if not cuenta_pago:
+                    ).fetchone()
+                    if not cuenta_pago or "credit" in str(cuenta_pago[1]).lower().replace("é", "e") or (cuenta_pago[0] or 0) < cuota:
                         self.conn.rollback()
                         return False
+                    cursor.execute("UPDATE cuentas_bancarias SET saldo=saldo-? WHERE id=?", (cuota, cuenta_pago_id))
+
+                if tarjeta_id is None:
+                    cursor.execute(
+                        "INSERT INTO transferencias (cuenta_origen,cuenta_destino,monto,fecha,descripcion,credito_id) "
+                        "VALUES (?,NULL,?,?,?,?)",
+                        (cuenta_pago_id, cuota, datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                         f"Pago de crédito: {descripcion}", id_credito),
+                    )
+                if tarjeta_id is not None:
+                    if cuenta_pago_id is not None:
+                        cuenta_pago = cursor.execute(
+                            "SELECT saldo,tipo_cuenta FROM cuentas_bancarias WHERE id=? AND activa=1",
+                            (cuenta_pago_id,),
+                        ).fetchone()
+                        if not cuenta_pago or "credit" in str(cuenta_pago[1]).lower().replace("é", "e") or (cuenta_pago[0] or 0) < cuota:
+                            self.conn.rollback()
+                            return False
                     cursor.execute(
                         "SELECT saldo FROM cuentas_bancarias "
                         "WHERE id = ? AND activa = 1 AND tipo_cuenta = 'credito'",
@@ -1267,10 +1478,11 @@ class Database:
                         return False
 
                     fecha = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-                    cursor.execute(
-                        "UPDATE cuentas_bancarias SET saldo = saldo - ? WHERE id = ?",
-                        (cuota, cuenta_pago_id),
-                    )
+                    if cuenta_pago_id is not None:
+                        cursor.execute(
+                            "UPDATE cuentas_bancarias SET saldo = saldo - ? WHERE id = ?",
+                            (cuota, cuenta_pago_id),
+                        )
                     cursor.execute(
                         "UPDATE cuentas_bancarias SET saldo = saldo + ? WHERE id = ?",
                         (cuota, tarjeta_id),

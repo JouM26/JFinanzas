@@ -620,6 +620,9 @@ def main(page: ft.Page):
         options=[],
         visible=False
     )
+    cuotas_movimiento = ft.TextField(
+        label="Número de cuotas", value="1", keyboard_type=ft.KeyboardType.NUMBER, visible=False
+    )
     
     def actualizar_opciones_destino():
         """Actualiza las etiquetas y opciones según el tipo de movimiento"""
@@ -647,6 +650,7 @@ def main(page: ft.Page):
     def actualizar_selector_banco():
         """Muestra solo cuentas compatibles con el método elegido."""
         medio_pago = dropdown_destino_movimiento.value
+        cuotas_movimiento.visible = medio_pago == "tarjeta_credito"
         requiere_cuenta = medio_pago in ("banco", "tarjeta_credito")
         dropdown_banco_movimiento.visible = requiere_cuenta
 
@@ -873,6 +877,8 @@ def main(page: ft.Page):
         total_creditos = db.obtener_cuotas_creditos_para_mes(mes_actual, anio_actual)
         gastos_fijos = total_subs + total_cuotas + total_creditos
         disponible_mes = ingresos_mes - gastos_mes - gastos_fijos
+        disponible_mes -= db.obtener_reserva_ahorro_mes(mes_actual, anio_actual)
+        disponible_mes -= db.obtener_prestado_personal_mes(mes_actual, anio_actual)
         
         # Gastos por categoría
         gastos_categoria = db.obtener_gastos_por_categoria(mes_actual, anio_actual)
@@ -1248,6 +1254,101 @@ def main(page: ft.Page):
         
         return ft.Column([header, lista_subs], spacing=0, expand=True)
     
+    def abrir_formulario_por_cobrar(deuda_id=None):
+        persona = ft.TextField(label="Persona")
+        concepto = ft.TextField(label="Concepto (opcional)")
+        monto = ft.TextField(label="Monto", keyboard_type=ft.KeyboardType.NUMBER, on_change=formatear_campo_importe)
+        vencimiento = ft.TextField(label="Vencimiento AAAA-MM-DD (opcional)")
+        destino = ft.Dropdown(label="Sacar de" if deuda_id is None else "Recibir en", hint_text="Elige efectivo o banco", options=[
+            ft.dropdown.Option("efectivo", "Efectivo"),
+            *[ft.dropdown.Option(f"banco_{c[0]}", f"{c[1]} ({c[2]})")
+              for c in db.obtener_cuentas_bancarias()
+              if "credit" not in str(c[2]).lower().replace("é", "e")],
+        ])
+
+        def cerrar(_):
+            dialogo.open = False
+            page.update()
+
+        def guardar(_):
+            try:
+                valor = float(normalizar_texto_importe(monto.value))
+                if valor <= 0:
+                    raise ValueError()
+                fecha = (vencimiento.value or "").strip()
+                if fecha:
+                    datetime.date.fromisoformat(fecha)
+                if deuda_id is None:
+                    if not (persona.value or "").strip():
+                        persona.error_text = "Ingresa el nombre."
+                        page.update()
+                        return
+                    if not destino.value:
+                        destino.error_text = "Selecciona efectivo o una cuenta."
+                        page.update()
+                        return
+                    cuenta_id = int(destino.value.split("_", 1)[1]) if destino.value.startswith("banco_") else None
+                    ok = db.agregar_por_cobrar(persona.value, concepto.value, valor, fecha or None, cuenta_id)
+                else:
+                    if not destino.value:
+                        destino.error_text = "Selecciona efectivo o una cuenta."
+                        page.update()
+                        return
+                    cuenta_id = int(destino.value.split("_", 1)[1]) if destino.value.startswith("banco_") else None
+                    ok = db.registrar_cobro_personal(deuda_id, valor, cuenta_id)
+                if not ok:
+                    monto.error_text = "No se pudo guardar. Revisa el saldo pendiente."
+                    page.update()
+                    return
+            except (ValueError, TypeError):
+                monto.error_text = "Revisa el monto y la fecha."
+                page.update()
+                return
+            dialogo.open = False
+            page.update()
+            actualizar_vista()
+            page.show_snack_bar(ft.SnackBar(content=ft.Text("Registro guardado"), bgcolor=get_colores()["verde"]))
+
+        dialogo = ft.AlertDialog(
+            modal=True, title=ft.Text("Registrar deuda a mi favor" if deuda_id is None else "Registrar cobro"),
+            content=ft.Column(
+                [persona, concepto, monto, destino, vencimiento] if deuda_id is None else [monto, destino],
+                tight=True, scroll=ft.ScrollMode.AUTO,
+            ),
+            actions=[ft.TextButton("Cancelar", on_click=cerrar), ft.ElevatedButton("Guardar", on_click=guardar)],
+        )
+        page.open(dialogo)
+
+    def crear_vista_por_cobrar():
+        colores = get_colores()
+        deudas = db.obtener_por_cobrar()
+        total = sum(monto - cobrado for _, _, _, monto, _, _, cobrado in deudas)
+        tarjetas = ft.ListView(expand=True, spacing=10, padding=10)
+        for id_deuda, persona, concepto, monto, fecha, vencimiento, cobrado in deudas:
+            pendiente = monto - cobrado
+            tarjetas.controls.append(ft.Container(
+                content=ft.Column([
+                    ft.Text(persona, size=17, weight=ft.FontWeight.BOLD, color=colores["texto"]),
+                    ft.Text(concepto or "Préstamo personal", color=colores["texto_secundario"]),
+                    ft.Text(f"Pendiente: ${pendiente:,.0f}", color=colores["verde"]),
+                    ft.Text(f"Cobrado: ${cobrado:,.0f} · Total: ${monto:,.0f}", color=colores["texto"]),
+                    ft.Text(f"Vence: {vencimiento or 'Sin fecha'}", color=colores["texto_secundario"]),
+                    ft.ElevatedButton("Registrar cobro" if pendiente > 0 else "Saldado",
+                                      disabled=pendiente <= 0,
+                                      on_click=lambda e, x=id_deuda: abrir_formulario_por_cobrar(x)),
+                ], spacing=6), padding=14, bgcolor=colores["tarjeta"], border_radius=12,
+            ))
+        if not deudas:
+            tarjetas.controls.append(ft.Text("No hay deudas a tu favor registradas.", color=colores["texto_secundario"]))
+        return ft.Column([
+            ft.Container(content=ft.Column([
+                ft.Text("Por cobrar", size=20, weight=ft.FontWeight.BOLD, color=colores["texto"]),
+                ft.Text(f"Pendiente total: ${total:,.0f}", color=colores["verde"], size=16),
+                ft.ElevatedButton("Agregar deuda", icon="add", on_click=lambda e: abrir_formulario_por_cobrar()),
+            ]), padding=16),
+            tarjetas,
+        ], expand=True)
+
     def crear_vista_prestamos():
         """Crea la vista de préstamos bancarios"""
         colores = get_colores()
@@ -2061,6 +2162,16 @@ def main(page: ft.Page):
             return
 
         medio_pago = dropdown_destino_movimiento.value or "efectivo"
+        cuotas = 1
+        if medio_pago == "tarjeta_credito":
+            try:
+                cuotas = int(cuotas_movimiento.value or "")
+                if cuotas < 1 or cuotas > 120:
+                    raise ValueError()
+            except ValueError:
+                cuotas_movimiento.error_text = "Ingresa entre 1 y 120 cuotas."
+                page.update()
+                return
         cuenta_id = None
         if medio_pago in ("banco", "tarjeta_credito"):
             if not dropdown_banco_movimiento.value:
@@ -2090,7 +2201,7 @@ def main(page: ft.Page):
         else:
             exito, mensaje = db.registrar_movimiento_financiero(
                 dropdown_tipo.value, dropdown_cat.value, monto, input_desc.value,
-                medio_pago, cuenta_id
+                medio_pago, cuenta_id, cuotas
             )
         if exito:
             # Limpiar campos y cerrar diálogo
@@ -2099,6 +2210,9 @@ def main(page: ft.Page):
             input_desc.error_text = None
             input_monto.error_text = None
             dropdown_banco_movimiento.visible = False
+            cuotas_movimiento.value = "1"
+            cuotas_movimiento.error_text = None
+            cuotas_movimiento.visible = False
             bottom_sheet_movimiento.open = False
             registro_editando[0] = None
             registro_editando[1] = None
@@ -2260,14 +2374,37 @@ def main(page: ft.Page):
             input_ahorro_meta.error_text = "Debe ser mayor a 0"
             page.update()
             return
+
+        try:
+            aporte = float(normalizar_texto_importe(aporte_inicial_ahorro.value) or 0)
+        except ValueError:
+            aporte_inicial_ahorro.error_text = "Monto inválido"
+            page.update()
+            return
+        if aporte < 0 or aporte > meta:
+            aporte_inicial_ahorro.error_text = "Debe estar entre 0 y la meta"
+            page.update()
+            return
+        if aporte > 0 and registro_editando[0] != "ahorro" and not origen_ahorro.value:
+            origen_ahorro.error_text = "Selecciona efectivo o una cuenta."
+            page.update()
+            return
+
+        if registro_editando[0] == "ahorro":
+            if db.editar_ahorro(registro_editando[1], input_ahorro_nombre.value, meta):
+                registro_editando[:] = [None, None]
+                bottom_sheet_ahorro.open = False
+                actualizar_vista()
+            return
         
-        if db.agregar_ahorro(input_ahorro_nombre.value, meta):
+        if db.agregar_ahorro(input_ahorro_nombre.value, meta, aporte, cuenta_origen_ahorro(origen_ahorro)):
             input_ahorro_nombre.value = ""
             input_ahorro_meta.value = ""
+            aporte_inicial_ahorro.value = ""
             bottom_sheet_ahorro.open = False
             actualizar_vista()
         else:
-            input_ahorro_nombre.error_text = "Error al guardar"
+            aporte_inicial_ahorro.error_text = "No se pudo guardar. Revisa el saldo de la cuenta."
             page.update()
     
     def guardar_cuenta_bancaria(e):
@@ -2326,28 +2463,15 @@ def main(page: ft.Page):
         if not info_credito:
             return
 
-        _, tarjeta_id = info_credito
-        if tarjeta_id is None:
-            if db.registrar_pago_credito(id_cred):
-                actualizar_vista()
-            return
-
         cuentas_pago = [
             cuenta for cuenta in db.obtener_cuentas_bancarias()
             if cuenta[2] in ("debito", "ahorro", "inversion")
         ]
-        if not cuentas_pago:
-            page.show_snack_bar(ft.SnackBar(
-                content=ft.Text("Agrega una cuenta bancaria para registrar el pago de la tarjeta."),
-                bgcolor=colores["naranja"],
-            ))
-            return
-
         dropdown_credito_cuenta_pago.options = [
-            ft.dropdown.Option(str(cuenta[0]), f"{cuenta[1]} ({cuenta[2]})")
-            for cuenta in cuentas_pago
+            ft.dropdown.Option("efectivo", "Efectivo"),
+            *[ft.dropdown.Option(str(cuenta[0]), f"{cuenta[1]} ({cuenta[2]})") for cuenta in cuentas_pago],
         ]
-        dropdown_credito_cuenta_pago.value = str(cuentas_pago[0][0])
+        dropdown_credito_cuenta_pago.value = None
         dropdown_credito_cuenta_pago.error_text = None
         credito_id_pago[0] = id_cred
         bottom_sheet_pago_credito.open = True
@@ -2359,11 +2483,12 @@ def main(page: ft.Page):
             page.update()
             return
 
-        if db.registrar_pago_credito(
-            credito_id_pago[0], int(dropdown_credito_cuenta_pago.value)
-        ):
+        origen = dropdown_credito_cuenta_pago.value
+        cuenta_id = None if origen == "efectivo" else int(origen)
+        if db.registrar_pago_credito(credito_id_pago[0], cuenta_id):
             bottom_sheet_pago_credito.open = False
             actualizar_vista()
+            page.show_snack_bar(ft.SnackBar(content=ft.Text("Pago registrado"), bgcolor=get_colores()["verde"]))
         else:
             dropdown_credito_cuenta_pago.error_text = "No se pudo registrar el pago. Revisa las cuentas."
             page.update()
@@ -2522,6 +2647,28 @@ def main(page: ft.Page):
         border_color="teal700",
         focused_border_color="teal900"
     )
+    origen_ahorro = ft.Dropdown(label="Origen del aporte", hint_text="Selecciona una opción")
+    origen_operacion_ahorro = ft.Dropdown(label="Origen / destino del dinero", hint_text="Selecciona una opción")
+
+    def cargar_origen_ahorro(selector):
+        opciones = [ft.dropdown.Option("efectivo", "Efectivo")]
+        for cuenta in db.obtener_cuentas_bancarias():
+            if "credit" not in str(cuenta[2]).lower().replace("é", "e"):
+                opciones.append(ft.dropdown.Option(f"banco_{cuenta[0]}", f"{cuenta[1]} ({cuenta[2]})"))
+        selector.options = opciones
+        selector.value = None
+        selector.error_text = None
+
+    def cuenta_origen_ahorro(selector):
+        valor = selector.value
+        if not valor:
+            return None
+        return int(valor.split("_", 1)[1]) if valor.startswith("banco_") else None
+
+    aporte_inicial_ahorro = ft.TextField(
+        label="Aporte inicial (opcional)", keyboard_type=ft.KeyboardType.NUMBER,
+        color=colores["texto"], on_change=formatear_campo_importe,
+    )
     
     # Campos para cuentas bancarias
     input_banco_nombre = ft.TextField(
@@ -2602,6 +2749,7 @@ def main(page: ft.Page):
                     dropdown_tipo,
                     dropdown_destino_movimiento,
                     dropdown_banco_movimiento,
+                    cuotas_movimiento,
                     dropdown_cat,
                     input_desc,
                     input_monto,
@@ -2815,6 +2963,8 @@ def main(page: ft.Page):
                     ft.Text("🎯 Crear Meta de Ahorro", size=20, weight=ft.FontWeight.BOLD),
                     input_ahorro_nombre,
                     input_ahorro_meta,
+                    aporte_inicial_ahorro,
+                    origen_ahorro,
                     ft.ElevatedButton("Crear Meta", on_click=guardar_ahorro, width=float("inf"))
                 ],
                 tight=True,
@@ -2839,6 +2989,8 @@ def main(page: ft.Page):
                 [
                     ft.Text("💰 Modificar Ahorro", size=20, weight=ft.FontWeight.BOLD),
                     input_monto_ahorro,
+                    origen_operacion_ahorro,
+                    ft.Text("Elige de dónde sale el aporte o dónde recibir el retiro."),
                     ft.ElevatedButton("Confirmar", on_click=lambda e: confirmar_operacion_ahorro(e), width=float("inf"))
                 ],
                 tight=True,
@@ -2853,6 +3005,7 @@ def main(page: ft.Page):
     )
     
     def abrir_agregar_monto(id_ahorro):
+        cargar_origen_ahorro(origen_operacion_ahorro)
         ahorro_id_operacion[0] = id_ahorro
         operacion_tipo[0] = "agregar"
         input_monto_ahorro.value = ""
@@ -2862,6 +3015,7 @@ def main(page: ft.Page):
         page.update()
     
     def abrir_retirar_monto(id_ahorro):
+        cargar_origen_ahorro(origen_operacion_ahorro)
         ahorro_id_operacion[0] = id_ahorro
         operacion_tipo[0] = "retirar"
         input_monto_ahorro.value = ""
@@ -2889,19 +3043,22 @@ def main(page: ft.Page):
             input_monto_ahorro.error_text = "Debe ser mayor a 0"
             page.update()
             return
+
+        if not origen_operacion_ahorro.value:
+            origen_operacion_ahorro.error_text = "Selecciona efectivo o una cuenta."
+            page.update()
+            return
         
-        exito = False
-        if operacion_tipo[0] == "agregar":
-            exito = db.agregar_monto_ahorro(ahorro_id_operacion[0], monto)
-        else:
-            exito = db.retirar_monto_ahorro(ahorro_id_operacion[0], monto)
+        exito = db.operar_ahorro_con_origen(
+            ahorro_id_operacion[0], monto, cuenta_origen_ahorro(origen_operacion_ahorro), retirar=operacion_tipo[0] == "retirar"
+        )
         
         if exito:
             input_monto_ahorro.value = ""
             bottom_sheet_monto_ahorro.open = False
             actualizar_vista()
         else:
-            input_monto_ahorro.error_text = "Error en la operación"
+            input_monto_ahorro.error_text = "Revisa el saldo disponible y el importe de la meta."
             page.update()
     
     # Dialogo para agregar cuenta bancaria
@@ -3027,6 +3184,8 @@ def main(page: ft.Page):
             input_prest_cuota.error_text = None
             input_prest_dia.error_text = None
             bottom_sheet_prestamo.open = True
+        elif vista_actual == "por_cobrar":
+            abrir_formulario_por_cobrar()
         elif vista_actual == "creditos":
             # Limpiar campos de crédito
             input_credito_desc.value = ""
@@ -3046,6 +3205,12 @@ def main(page: ft.Page):
             input_ahorro_meta.value = ""
             input_ahorro_nombre.error_text = None
             input_ahorro_meta.error_text = None
+            registro_editando[:] = [None, None]
+            aporte_inicial_ahorro.value = ""
+            aporte_inicial_ahorro.error_text = None
+            aporte_inicial_ahorro.visible = True
+            origen_ahorro.visible = True
+            cargar_origen_ahorro(origen_ahorro)
             bottom_sheet_ahorro.open = True
         elif vista_actual == "bancos":
             # Limpiar campos de cuenta bancaria
@@ -3068,6 +3233,8 @@ def main(page: ft.Page):
             dropdown_tipo.value = "gasto"
             dropdown_cat.value = "Comida"
             dropdown_destino_movimiento.value = "efectivo"
+            cuotas_movimiento.value = "1"
+            cuotas_movimiento.error_text = None
             dropdown_banco_movimiento.visible = False
             actualizar_opciones_destino()
             bottom_sheet_movimiento.open = True
@@ -3144,6 +3311,8 @@ def main(page: ft.Page):
         
         input_ahorro_nombre.value = nombre
         input_ahorro_meta.value = formatear_texto_importe(meta)
+        aporte_inicial_ahorro.visible = False
+        origen_ahorro.visible = False
         
         bottom_sheet_ahorro.open = True
         page.update()
@@ -3896,6 +4065,8 @@ def main(page: ft.Page):
             contenedor_principal.controls.append(crear_vista_suscripciones())
         elif vista_actual == "prestamos":
             contenedor_principal.controls.append(crear_vista_prestamos())
+        elif vista_actual == "por_cobrar":
+            contenedor_principal.controls.append(crear_vista_por_cobrar())
         elif vista_actual == "creditos":
             contenedor_principal.controls.append(crear_vista_creditos())
         elif vista_actual == "ahorros":
@@ -3959,6 +4130,7 @@ def main(page: ft.Page):
         ("ahorros", "savings", "Ahorros"),
         ("suscripciones", "subscriptions", "Suscripciones"),
         ("prestamos", "account_balance", "Préstamos"),
+        ("por_cobrar", "handshake", "Por cobrar"),
         ("creditos", "credit_card", "Créditos"),
         ("bancos", "account_balance_wallet", "Cuentas"),
         ("transferencias", "swap_horiz", "Transferencias"),

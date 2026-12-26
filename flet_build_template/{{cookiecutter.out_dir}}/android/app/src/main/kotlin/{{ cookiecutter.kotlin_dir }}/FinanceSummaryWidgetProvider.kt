@@ -169,11 +169,16 @@ class FinanceSummaryWidgetProvider : AppWidgetProvider() {
     /** Sigue la misma fórmula de Inicio: ingresos - gastos - compromisos del mes. */
     private fun availableBalanceThisMonth(db: SQLiteDatabase): Double {
         val ingresos = sum(db, "SELECT COALESCE(SUM(monto), 0) FROM movimientos WHERE tipo='ingreso' AND strftime('%Y-%m',fecha)=strftime('%Y-%m','now','localtime')")
-        val gastos = sum(db, "SELECT COALESCE(SUM(monto), 0) FROM movimientos WHERE tipo='gasto' AND strftime('%Y-%m',fecha)=strftime('%Y-%m','now','localtime')")
+        val gastosMovimientos = sum(db, "SELECT COALESCE(SUM(monto), 0) FROM movimientos WHERE tipo='gasto' AND strftime('%Y-%m',fecha)=strftime('%Y-%m','now','localtime')")
+        val pagosManuales = sum(db, "SELECT COALESCE(SUM(t.monto),0) FROM transferencias t JOIN creditos c ON c.id=t.credito_id WHERE c.movimiento_id IS NULL AND strftime('%Y-%m',t.fecha)=strftime('%Y-%m','now','localtime')")
+        val gastos = gastosMovimientos + pagosManuales
         val suscripciones = sum(db, "SELECT COALESCE(SUM(monto), 0) FROM suscripciones WHERE activa=1")
         val prestamos = sum(db, "SELECT COALESCE(SUM(cuota_mensual), 0) FROM prestamos WHERE activo=1")
-        val creditos = sum(db, "SELECT COALESCE(SUM(cuota_mensual), 0) FROM creditos WHERE pagado=0 AND (movimiento_id IS NULL OR substr(fecha_compra,1,7) != strftime('%Y-%m','now','localtime'))")
-        return ingresos - gastos - suscripciones - prestamos - creditos
+        val creditos = sum(db, "SELECT COALESCE(SUM(MAX(0, cuota - pagado_mes)),0) FROM (SELECT c.id, c.cuota_mensual AS cuota, COALESCE(SUM(t.monto),0) AS pagado_mes FROM creditos c LEFT JOIN transferencias t ON t.credito_id=c.id AND strftime('%Y-%m',t.fecha)=strftime('%Y-%m','now','localtime') WHERE c.pagado=0 AND (c.movimiento_id IS NULL OR substr(c.fecha_compra,1,7)!=strftime('%Y-%m','now','localtime')) GROUP BY c.id)")
+        val reserva = sum(db, "SELECT COALESCE(SUM(CASE WHEN tipo='aporte' THEN monto ELSE -monto END), 0) FROM ahorro_operaciones WHERE strftime('%Y-%m',fecha)=strftime('%Y-%m','now','localtime')")
+        val cobros = sum(db, "SELECT COALESCE(SUM(monto),0) FROM cobros_personales WHERE strftime('%Y-%m',fecha)=strftime('%Y-%m','now','localtime')")
+        val desembolsos = sum(db, "SELECT COALESCE(SUM(monto),0) FROM cuentas_por_cobrar WHERE desembolsado=1 AND strftime('%Y-%m',fecha)=strftime('%Y-%m','now','localtime')")
+        return ingresos + cobros - gastos - desembolsos - suscripciones - prestamos - creditos - reserva
     }
 
     private fun formatMoney(value: Double): String {
