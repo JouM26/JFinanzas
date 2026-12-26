@@ -1319,6 +1319,29 @@ def main(page: ft.Page):
         )
         page.open(dialogo)
 
+    def eliminar_por_cobrar_saldado(id_deuda, persona):
+        def cancelar(_):
+            dialogo.open = False
+            page.update()
+
+        def confirmar(_):
+            ok = db.archivar_por_cobrar_saldado(id_deuda)
+            dialogo.open = False
+            page.update()
+            actualizar_vista()
+            page.show_snack_bar(ft.SnackBar(
+                content=ft.Text("Deuda retirada de la lista" if ok else "La deuda aún tiene saldo pendiente."),
+                bgcolor=get_colores()["verde"] if ok else "red",
+            ))
+
+        dialogo = ft.AlertDialog(
+            modal=True, title=ft.Text("Eliminar de la lista"),
+            content=ft.Text(f"¿Retirar la deuda saldada de {persona}? Sus cobros se conservarán en el balance."),
+            actions=[ft.TextButton("Cancelar", on_click=cancelar),
+                     ft.ElevatedButton("Eliminar", on_click=confirmar, bgcolor="red", color="white")],
+        )
+        page.open(dialogo)
+
     def crear_vista_por_cobrar():
         colores = get_colores()
         deudas = db.obtener_por_cobrar()
@@ -1333,9 +1356,10 @@ def main(page: ft.Page):
                     ft.Text(f"Pendiente: ${pendiente:,.0f}", color=colores["verde"]),
                     ft.Text(f"Cobrado: ${cobrado:,.0f} · Total: ${monto:,.0f}", color=colores["texto"]),
                     ft.Text(f"Vence: {vencimiento or 'Sin fecha'}", color=colores["texto_secundario"]),
-                    ft.ElevatedButton("Registrar cobro" if pendiente > 0 else "Saldado",
-                                      disabled=pendiente <= 0,
+                    ft.ElevatedButton("Registrar cobro", visible=pendiente > 0,
                                       on_click=lambda e, x=id_deuda: abrir_formulario_por_cobrar(x)),
+                    ft.OutlinedButton("Eliminar saldado", icon="delete_outline", visible=pendiente <= 0,
+                                      on_click=lambda e, x=id_deuda, p=persona: eliminar_por_cobrar_saldado(x, p)),
                 ], spacing=6), padding=14, bgcolor=colores["tarjeta"], border_radius=12,
             ))
         if not deudas:
@@ -1510,7 +1534,8 @@ def main(page: ft.Page):
                 id_cred, descripcion, banco, monto_total, meses_totales, cuota_mensual, meses_pagados, fecha_compra, tasa_interes, pagado = credito
                 
                 meses_restantes = meses_totales - meses_pagados
-                saldo_pendiente = meses_restantes * cuota_mensual
+                saldo_pendiente = max(0, max(monto_total, meses_totales * cuota_mensual) -
+                                      max(db.detalle_saldo_credito(id_cred)[3], meses_pagados * cuota_mensual))
                 porcentaje_pagado = (meses_pagados / meses_totales * 100) if meses_totales > 0 else 0
                 
                 # Determinar si tiene intereses
@@ -1550,14 +1575,13 @@ def main(page: ft.Page):
                         ], alignment=ft.MainAxisAlignment.SPACE_AROUND),
                         ft.ProgressBar(value=porcentaje_pagado/100, color=colores["indigo"], bgcolor=colores["indigo_bg"]),
                         ft.Text(f"{porcentaje_pagado:.1f}% pagado · Faltan {meses_restantes} meses", size=11, color=colores["indigo"], text_align=ft.TextAlign.CENTER),
-                        ft.ElevatedButton(
-                            "Pagar Mensualidad",
-                            icon="payment",
-                            on_click=lambda e, x=id_cred: registrar_pago_credito_directo(x),
-                            bgcolor=colores["indigo"],
-                            color="white",
-                            width=float("inf")
-                        )
+                        ft.Row([
+                            ft.ElevatedButton("Pagar cuota", icon="payment", expand=True,
+                                on_click=lambda e, x=id_cred: registrar_pago_credito_directo(x),
+                                bgcolor=colores["indigo"], color="white"),
+                            ft.OutlinedButton("Abonar", icon="add", expand=True,
+                                on_click=lambda e, x=id_cred: registrar_pago_credito_directo(x, abono=True)),
+                        ])
                     ], spacing=8),
                     padding=12,
                     border_radius=12,
@@ -2457,11 +2481,24 @@ def main(page: ft.Page):
             actualizar_vista()
     
     credito_id_pago = [None]
+    credito_es_abono = [False]
+    resumen_pago_credito = ft.Text(color=colores["texto"], size=16, weight=ft.FontWeight.BOLD)
+    monto_abono_credito = ft.TextField(
+        label="Monto del abono", keyboard_type=ft.KeyboardType.NUMBER,
+        on_change=formatear_campo_importe, visible=False,
+    )
 
-    def registrar_pago_credito_directo(id_cred):
-        info_credito = db.obtener_info_pago_credito(id_cred)
+    def registrar_pago_credito_directo(id_cred, abono=False):
+        info_credito = db.detalle_saldo_credito(id_cred)
         if not info_credito:
             return
+        nombre, cuota, total, abonado = info_credito
+        pendiente = max(0, total - abonado)
+        credito_es_abono[0] = abono
+        resumen_pago_credito.value = f"{nombre}\nPendiente: ${pendiente:,.0f} · Cuota: ${cuota:,.0f}"
+        monto_abono_credito.value = ""
+        monto_abono_credito.error_text = None
+        monto_abono_credito.visible = abono
 
         cuentas_pago = [
             cuenta for cuenta in db.obtener_cuentas_bancarias()
@@ -2485,10 +2522,21 @@ def main(page: ft.Page):
 
         origen = dropdown_credito_cuenta_pago.value
         cuenta_id = None if origen == "efectivo" else int(origen)
-        if db.registrar_pago_credito(credito_id_pago[0], cuenta_id):
+        monto = None
+        if credito_es_abono[0]:
+            try:
+                monto = float(normalizar_texto_importe(monto_abono_credito.value))
+                detalle = db.detalle_saldo_credito(credito_id_pago[0])
+                if monto <= 0 or not detalle or monto > detalle[2] - detalle[3]:
+                    raise ValueError()
+            except (ValueError, TypeError):
+                monto_abono_credito.error_text = "Ingresa un monto válido hasta el saldo pendiente."
+                page.update()
+                return
+        if db.registrar_pago_credito(credito_id_pago[0], cuenta_id, monto):
             bottom_sheet_pago_credito.open = False
             actualizar_vista()
-            page.show_snack_bar(ft.SnackBar(content=ft.Text("Pago registrado"), bgcolor=get_colores()["verde"]))
+            page.show_snack_bar(ft.SnackBar(content=ft.Text("Abono registrado" if credito_es_abono[0] else "Pago registrado"), bgcolor=get_colores()["verde"]))
         else:
             dropdown_credito_cuenta_pago.error_text = "No se pudo registrar el pago. Revisa las cuentas."
             page.update()
@@ -2840,12 +2888,19 @@ def main(page: ft.Page):
         ft.Container(
             ft.Column(
                 [
-                    ft.Text("💳 Registrar pago de tarjeta", size=20, weight=ft.FontWeight.BOLD),
-                    ft.Text("El pago reducirá la deuda de la tarjeta y se descontará de esta cuenta."),
+                    ft.Row([
+                        ft.Icon("credit_card", color=get_colores()["indigo"], size=28),
+                        ft.Text("Pago de crédito", size=20, weight=ft.FontWeight.BOLD, color=get_colores()["texto"]),
+                    ]),
+                    ft.Container(content=resumen_pago_credito, padding=14,
+                                 bgcolor=get_colores()["indigo_bg"], border_radius=12),
+                    ft.Text("Elige cómo pagas y reduce el saldo pendiente.", color=get_colores()["texto_secundario"]),
+                    monto_abono_credito,
                     dropdown_credito_cuenta_pago,
                     ft.ElevatedButton(
                         "Confirmar pago",
                         on_click=confirmar_pago_credito,
+                        bgcolor=get_colores()["indigo"], color="white",
                         width=float("inf"),
                     ),
                 ],
@@ -2854,6 +2909,7 @@ def main(page: ft.Page):
                 scroll=ft.ScrollMode.AUTO,
             ),
             padding=20,
+            bgcolor=get_colores()["tarjeta"],
             border_radius=ft.border_radius.only(top_left=20, top_right=20),
         ),
         is_scroll_controlled=True,

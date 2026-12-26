@@ -169,6 +169,7 @@ class Database:
         # Migración aditiva para conservar las bases de datos ya existentes.
         columnas_nuevas = {
             "cuentas_por_cobrar": {
+                "archivada": "INTEGER DEFAULT 0",
                 "desembolsado": "INTEGER DEFAULT 0",
                 "medio_pago": "TEXT",
                 "cuenta_bancaria_id": "INTEGER",
@@ -184,6 +185,7 @@ class Database:
                 "credito_id": "INTEGER",
             },
             "creditos": {
+                "monto_abonado": "REAL DEFAULT 0",
                 "cuenta_bancaria_id": "INTEGER",
                 "movimiento_id": "INTEGER",
             },
@@ -1070,8 +1072,20 @@ class Database:
         return self.conn.execute("""
             SELECT d.id,d.persona,d.concepto,d.monto,d.fecha,d.vencimiento,COALESCE(SUM(c.monto),0)
             FROM cuentas_por_cobrar d LEFT JOIN cobros_personales c ON c.deuda_id=d.id
-            GROUP BY d.id ORDER BY d.id DESC
+            WHERE COALESCE(d.archivada,0)=0 GROUP BY d.id ORDER BY d.id DESC
         """).fetchall()
+
+    def archivar_por_cobrar_saldado(self, deuda_id):
+        try:
+            cursor = self.conn.execute("""
+                UPDATE cuentas_por_cobrar SET archivada=1 WHERE id=?
+                AND monto <= (SELECT COALESCE(SUM(monto),0) FROM cobros_personales WHERE deuda_id=?)
+            """, (deuda_id, deuda_id))
+            self.conn.commit()
+            return cursor.rowcount == 1
+        except Exception:
+            self.conn.rollback()
+            return False
 
     def registrar_cobro_personal(self, deuda_id, monto, cuenta_id=None):
         try:
@@ -1427,19 +1441,34 @@ class Database:
             print(f"Error al consultar el crédito: {e}")
             return None
 
-    def registrar_pago_credito(self, id_credito, cuenta_pago_id=None):
+    def detalle_saldo_credito(self, id_credito):
+        return self.conn.execute("""
+            SELECT descripcion, cuota_mensual, MAX(monto_total, cuota_mensual * meses_sin_intereses),
+                   MAX(COALESCE(monto_abonado,0), meses_pagados * cuota_mensual)
+            FROM creditos WHERE id=? AND pagado=0
+        """, (id_credito,)).fetchone()
+
+    def registrar_pago_credito(self, id_credito, cuenta_pago_id=None, monto_abono=None):
         try:
             cursor = self.conn.cursor()
             cursor.execute("BEGIN IMMEDIATE")
             cursor.execute(
                 "SELECT descripcion, meses_sin_intereses, meses_pagados, cuota_mensual, "
-                "cuenta_bancaria_id FROM creditos WHERE id = ? AND pagado = 0",
+                "cuenta_bancaria_id, monto_total, COALESCE(monto_abonado,0) FROM creditos WHERE id = ? AND pagado = 0",
                 (id_credito,),
             )
             result = cursor.fetchone()
             if result:
-                descripcion, meses_totales, meses_pagados, cuota, tarjeta_id = result
-                nuevos_meses_pagados = meses_pagados + 1
+                descripcion, meses_totales, meses_pagados, cuota, tarjeta_id, total, abonado = result
+                abonado = max(abonado, meses_pagados * cuota)
+                total = max(total, cuota * meses_totales)
+                pendiente = max(0, total - abonado)
+                cuota = min(cuota, pendiente) if monto_abono is None else monto_abono
+                if cuota <= 0 or cuota > pendiente:
+                    self.conn.rollback()
+                    return False
+                nuevo_abonado = min(total, abonado + cuota)
+                nuevos_meses_pagados = min(meses_totales, int(nuevo_abonado / result[3] + 1e-9)) if result[3] > 0 else 0
 
                 if tarjeta_id is None and cuenta_pago_id is not None:
                     cuenta_pago = cursor.execute(
@@ -1494,12 +1523,8 @@ class Database:
                         (cuenta_pago_id, tarjeta_id, cuota, fecha, f"Pago de crédito: {descripcion}", id_credito),
                     )
                 
-                if nuevos_meses_pagados >= meses_totales:
-                    cursor.execute("UPDATE creditos SET meses_pagados = ?, pagado = 1 WHERE id = ?", 
-                                   (meses_totales, id_credito))
-                else:
-                    cursor.execute("UPDATE creditos SET meses_pagados = ? WHERE id = ?", 
-                                   (nuevos_meses_pagados, id_credito))
+                cursor.execute("UPDATE creditos SET meses_pagados=?, monto_abonado=?, pagado=? WHERE id=?",
+                               (nuevos_meses_pagados, nuevo_abonado, int(nuevo_abonado >= total), id_credito))
                 self.conn.commit()
                 return True
             self.conn.rollback()
